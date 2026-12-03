@@ -325,7 +325,7 @@ pin the layout against a real encoder.
 | +7     | `ADD_SIZE`    | uint32  | Byte count of the data area that follows. Equal to `TotalBlocks * 2 + RecSectors * 512` — see "Reconstructed data-area layout" below. |
 | +11    | `Version`     | uint8   | RAR-format version of the protected archive (i.e., `UNP_VER`-style: `0x14 = 20` for RAR 2.0/2.50 inputs). The 2002-era public spec text claimed "always 1", but observed RAR 2.50 fixtures write `0x14` here. |
 | +12    | `RecSectors`  | uint16  | `N` — number of 512-byte **parity** sectors emitted (i.e., the `-rrN` value with N ≤ 8 in RAR 2.50). |
-| +14    | `TotalBlocks` | uint32  | Number of full 512-byte **data** sectors covered by this record — `floor(protected_byte_count / 512)`. Trailing 0..511 bytes are **not** protected and don't appear in either the tag table or the parity. Confirmed by `fixtures/1.5-4.x/rar250_protect_head_rr1.rar` and `…_rr5.rar` (both have a 102971-byte preceding archive → 201 full sectors + 59 unprotected trailing bytes). |
+| +14    | `TotalBlocks` | uint32  | Number of 512-byte **data** sectors covered by this record — `ceil(protected_byte_count / 512)`. A short last sector is covered, zero-padded to 512 bytes, in both the tag table and the parity. Confirmed by `fixtures/1.5-4.x/rar250_protect_head_rr1.rar` (111 protected bytes → `TotalBlocks = 1`) and `…_rr5.rar` (102459 protected bytes = 200 full sectors + 59 bytes → `TotalBlocks = 201`). |
 | +18    | `Mark[8]`     | 8 bytes | The literal ASCII `"Protect!"` (`50 72 6f 74 65 63 74 21`). Not random / not zero — both RAR 2.50 fixtures committed in `fixtures/1.5-4.x/` write the same eight bytes. Public readers don't interpret; an encoder targeting compatibility should write the same constant. |
 
 **What public readers tell us, and what they don't.** Public readers
@@ -382,15 +382,17 @@ convention as the modern AV body's inverted-CRC32 field at `+0x1B`
 `update_crc32_dispatch(0xFFFF, 0xFFFF, sector, ds, 0x200)` and stores
 the returned uint16 directly without inverting.
 
-Only **full 512-byte sectors** are protected — `TotalBlocks` is
-`floor(protected_bytes / 512)`, and any trailing 0..511 bytes are
-silently unprotected (recovery cannot restore them). This is a
-RAR 2.50 quirk; the RAR 3.x+ `.rev` codec zero-pads to a full sector
-boundary instead.
+Every protected byte is covered: `TotalBlocks` is
+`ceil(protected_bytes / 512)`, and a short last sector is zero-padded
+to 512 bytes before its tag is taken and before it is XORed into its
+parity slot. RAR 3.x's inline `RR` record counts and pads its sectors
+the same way.
 
-Verified against four fixtures (604/604 sector tags match):
-`fixtures/1.5-4.x/rar250_protect_head_rr1.rar` (TotalBlocks=201),
-`…_rr5.rar` (TotalBlocks=201), and two further test variants.
+Verified against both committed fixtures, every tag and parity byte:
+`fixtures/1.5-4.x/rar250_protect_head_rr1.rar` (111 protected bytes,
+TotalBlocks=1) and `…_rr5.rar` (102459 protected bytes,
+TotalBlocks=201). A `floor` count with unpadded sectors reproduces
+neither.
 
 #### Parity sectors — interleaved XOR (not Reed–Solomon!)
 
@@ -435,13 +437,13 @@ section applies to `.rev` files (§3.5), not PROTECT_HEAD.
 def encode_recovery_record(archive_bytes, rec_sectors):
     # rec_sectors == N from -rrN  (1..8 in RAR 2.50)
     P = rec_sectors
-    total_blocks = len(archive_bytes) // 512   # floor — partial trailing bytes are NOT protected
-    # (any trailing 0..511 bytes are silently unprotected; recovery can't restore them)
+    total_blocks = -(-len(archive_bytes) // 512)   # ceil — a short last sector is covered
+    padded = archive_bytes.ljust(total_blocks * 512, b'\0')   # zero-padded to a full sector
 
     # Per-sector tags (low 16 bits of CRC32 running state)
     sector_tags = bytearray(total_blocks * 2)
     for i in range(total_blocks):
-        sector = archive_bytes[i*512 : (i+1)*512]
+        sector = padded[i*512 : (i+1)*512]
         tag = (~zlib.crc32(sector)) & 0xFFFF
         sector_tags[i*2:i*2+2] = struct.pack('<H', tag)
 
@@ -450,7 +452,7 @@ def encode_recovery_record(archive_bytes, rec_sectors):
     for i in range(total_blocks):
         slot = i % P
         for c in range(512):
-            parity[slot][c] ^= archive_bytes[i*512 + c]
+            parity[slot][c] ^= padded[i*512 + c]
     parity_blob = b''.join(bytes(p) for p in parity)
 
     emit_block_header(type=0x78, head_flags=0xC000,
@@ -464,7 +466,7 @@ def encode_recovery_record(archive_bytes, rec_sectors):
     emit_bytes(parity_blob)                 # RecSectors × 512 bytes
 ```
 
-End-to-end byte-exact reproduction of all four committed fixtures
+End-to-end byte-exact reproduction of both committed fixtures
 verifies this recipe.
 
 **Trap:** the RS codec is byte-oriented, but RAR processes 512-byte
