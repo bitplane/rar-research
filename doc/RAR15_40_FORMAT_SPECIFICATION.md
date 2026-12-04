@@ -1574,7 +1574,8 @@ RAR 2.50 fixtures pin every `PROTECT_HEAD` field — see
 - `Version` = the protected archive's `UNP_VER` (`0x14` for RAR 2.0
   inputs), not the previously-claimed constant `1`.
 - `ADD_SIZE = TotalBlocks * 2 + RecSectors * 512`. `TotalBlocks` is the
-  data-sector count; `RecSectors` is the parity-sector count (`-rrN`,
+  data-sector count, `ceil(protected_bytes / 512)`: a short last sector is
+  covered, zero-padded; `RecSectors` is the parity-sector count (`-rrN`,
   N ≤ 8 in RAR 2.50).
 - Two committed fixtures exercise the format:
   `fixtures/1.5-4.x/rar250_protect_head_rr1.rar` (N=1, smallest case)
